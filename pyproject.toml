@@ -48,7 +48,7 @@ dependencies = [
     "frida >= 17.26.0, < 18.0.0",
     "prompt-toolkit >= 2.0.0, < 4.0.0",
     "pygments >= 2.0.2, < 3.0.0",
-    "websockets >= 13.0.0, < 14.0.0",
+    "websockets >= 13.0.0, < 18.0.0",
 ]
 
 [project.urls]
