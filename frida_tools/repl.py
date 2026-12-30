@@ -5,8 +5,10 @@ import json
 import os
 import platform
 import re
+import select
 import shlex
 import signal
+import stat
 import string
 import sys
 import threading
@@ -1175,11 +1177,10 @@ class DumbStdinReader:
         self._result: Optional[Tuple[Optional[str], Optional[Exception]]] = None
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._get_input = input
+        self._get_input = self._make_input()
 
-        worker = threading.Thread(target=self._process_requests, name="stdin-reader")
-        worker.daemon = True
-        worker.start()
+        self._worker = threading.Thread(target=self._process_requests, name="stdin-reader", daemon=True)
+        self._worker.start()
 
         signal.signal(signal.SIGINT, lambda n, f: self._cancel_line())
 
@@ -1207,7 +1208,9 @@ class DumbStdinReader:
         while error is None:
             with self._lock:
                 while self._prompt is None:
-                    self._cond.wait()
+                    if self._valid_until():
+                        return
+                    self._cond.wait(0.05)
                 prompt = self._prompt
 
             try:
@@ -1220,6 +1223,45 @@ class DumbStdinReader:
                 self._prompt = None
                 self._result = (line, error)
                 self._cond.notify()
+
+    def _make_input(self) -> Callable[[str], str]:
+        if os.name != "posix":
+            return input
+        try:
+            fd = sys.stdin.fileno()
+            mode = os.fstat(fd).st_mode
+        except (AttributeError, OSError, ValueError):
+            return input
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            return input
+
+        # Waiting in input() would hold stdin's buffer lock during interpreter shutdown.
+        decoder = codecs.getincrementaldecoder(sys.stdin.encoding)(sys.stdin.errors)
+        pending = ""
+        eof = False
+
+        def get_input(prompt: str) -> str:
+            nonlocal pending, eof
+            print(prompt, end="", flush=True)
+            line = ""
+            while not self._valid_until():
+                part, newline, pending = pending.partition("\n")
+                line += part
+                if newline != "":
+                    return line[:-1] if line.endswith("\r") else line
+                if eof:
+                    if line == "":
+                        raise EOFError()
+                    return line
+
+                ready, _, _ = select.select([fd], [], [], 0.05)
+                if ready:
+                    data = os.read(fd, 8192)
+                    eof = len(data) == 0
+                    pending = decoder.decode(data, final=eof)
+            raise EOFError()
+
+        return get_input
 
     def _cancel_line(self) -> None:
         with self._lock:
